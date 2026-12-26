@@ -7,6 +7,6 @@ App(
     stack_size=3 * 1024,
     fap_version="1.0",
     fap_category="Tools",
-    fap_description="RU intercom master keys, RFID and NFC",
+    fap_description="RU intercom master keys + brute",
     requires=["gui"],
 )
