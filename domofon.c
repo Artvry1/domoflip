@@ -179,6 +179,7 @@ static void session_start_rfid(App* a) {
 }
 
 static void session_stop_rfid(App* a) {
+    UNUSED(a);
     furi_hal_rfid_tim_emulate_dma_stop();
     furi_hal_rfid_pins_reset();
 }
@@ -393,6 +394,10 @@ static void input(InputEvent* e, void* ctx) {
         } else if(e->key == InputKeyDown) {
             a->cur = (a->cur + 1) % 4;
         } else if(e->key == InputKeyOk) {
+#if !USE_NFC
+            /* NFC disabled at compile time - keep selection on RFID items */
+            if(a->cur > 1) a->cur = 0;
+#endif
             Mode mode = (a->cur < 2) ? ModeRfid : ModeNfc;
             Kind kind = (a->cur % 2) ? KBrute : KKeys;
             a->sc = ScWork;
