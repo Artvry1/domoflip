@@ -1,5 +1,8 @@
 /* Domofon Keys - 125 kHz intercom master keys and UID brute force.
- * EM-Marine emulation via furi_hal_rfid DMA waveform.
+ *
+ * EM4100 emulation: the DMA plays two arrays, one entry per carrier period.
+ * duration -> TIM ARR (period), pulse -> CCR3 (pulse width, 0 = silence).
+ * A frame is 64 bits, each bit 64 carrier periods, Manchester encoded.
  */
 
 #include <furi.h>
@@ -12,7 +15,9 @@
 #include <string.h>
 
 #define KEY_COUNT 20
-#define EM_HALF_TICKS 512
+#define EM_BITS 64
+#define EM_PERIODS_PER_HALF 32
+#define EM_PERIODS (EM_BITS * EM_PERIODS_PER_HALF * 2)
 
 typedef enum {
     ScreenMenu,
@@ -61,21 +66,16 @@ typedef struct {
     bool brute;
     uint32_t counter;
     uint8_t id[5];
-    uint32_t em_buf[256];
+    uint32_t em_dur[EM_PERIODS];
+    uint32_t em_pulse[EM_PERIODS];
     uint32_t em_len;
 } App;
 
-static void em4100_build(App* app) {
-    uint32_t* b = app->em_buf;
-    uint32_t n = 0;
+static void em_build(App* app) {
+    uint64_t frame = 0;
 
-    /* 9 header ones */
-    for(uint8_t i = 0; i < 9; i++) {
-        b[n++] = EM_HALF_TICKS;
-        b[n++] = EM_HALF_TICKS;
-    }
+    for(uint8_t i = 0; i < 9; i++) frame = (frame << 1) | 1;
 
-    /* 10 nibbles, each with an even row parity bit in front */
     for(uint8_t nib = 0; nib < 10; nib++) {
         uint8_t src = app->id[nib / 2];
         uint8_t val = (nib % 2) ? (src & 0x0F) : (src >> 4);
@@ -84,43 +84,52 @@ static void em4100_build(App* app) {
         for(uint8_t k = 0; k < 4; k++) {
             if(val & (8 >> k)) ones++;
         }
-
-        bool row[5];
-        row[0] = (ones & 1) == 0;
-        for(uint8_t k = 0; k < 4; k++) row[k + 1] = (val & (8 >> k)) != 0;
-
-        for(uint8_t k = 0; k < 5; k++) {
-            b[n++] = EM_HALF_TICKS;
-            b[n++] = EM_HALF_TICKS;
-            if(row[k]) {
-                b[n - 2] = EM_HALF_TICKS;
-            }
+        frame = (frame << 1) | ((ones & 1) == 0);
+        for(uint8_t k = 0; k < 4; k++) {
+            frame = (frame << 1) | ((val & (8 >> k)) != 0);
         }
     }
 
-    /* 4 column parity bits + stop bit */
-    for(uint8_t k = 0; k < 5; k++) {
-        b[n++] = EM_HALF_TICKS;
-        b[n++] = EM_HALF_TICKS;
+    for(uint8_t c = 0; c < 4; c++) {
+        uint8_t sum = 0;
+        for(uint8_t r = 0; r < 10; r++) {
+            uint8_t src = app->id[r / 2];
+            uint8_t val = (r % 2) ? (src & 0x0F) : (src >> 4);
+            sum += (val & (8 >> c)) != 0;
+        }
+        frame = (frame << 1) | (sum & 1);
     }
+    frame = (frame << 1) | 0; /* stop bit */
 
+    uint32_t n = 0;
+    for(uint8_t bit = 0; bit < EM_BITS; bit++) {
+        bool level = (frame >> (EM_BITS - 1 - bit)) & 1;
+        for(uint8_t half = 0; half < 2; half++) {
+            bool on = (half == 0) ? level : !level;
+            for(uint8_t p = 0; p < EM_PERIODS_PER_HALF; p++) {
+                app->em_dur[n] = 1;
+                app->em_pulse[n] = on ? 1 : 0;
+                n++;
+            }
+        }
+    }
     app->em_len = n;
 }
 
-static void rfid_dma_callback(bool level, void* context) {
-    UNUSED(level);
+static void rfid_dma_callback(bool half, void* context) {
+    UNUSED(half);
     UNUSED(context);
 }
 
 static int32_t rfid_thread(void* ctx) {
     App* app = ctx;
-    furi_hal_rfid_init();
     furi_hal_rfid_tim_emulate_dma_start(
-        app->em_buf, app->em_len, rfid_dma_callback, FuriHalRfidEMTypeAsk, app);
+        app->em_dur, app->em_pulse, app->em_len, rfid_dma_callback, app);
     while(app->running) {
         furi_delay_ms(50);
     }
     furi_hal_rfid_tim_emulate_dma_stop();
+    furi_hal_rfid_pins_reset();
     return 0;
 }
 
@@ -138,7 +147,6 @@ static void draw_callback(Canvas* canvas, void* ctx) {
     canvas_set_color(canvas, ColorBlack);
 
     if(app->screen == ScreenMenu) {
-        canvas_set_font(canvas, FontPrimary);
         uint8_t y = app->cursor == 0 ? 26 : 36;
         canvas_draw_str(canvas, 6, 26, "Keys");
         canvas_draw_str(canvas, 6, 36, "Brute force");
@@ -146,11 +154,9 @@ static void draw_callback(Canvas* canvas, void* ctx) {
         canvas_set_color(canvas, ColorWhite);
         canvas_draw_str(canvas, 6, y, app->cursor == 0 ? "Keys" : "Brute force");
         canvas_set_color(canvas, ColorBlack);
-        canvas_set_font(canvas, FontSecondary);
         canvas_draw_str_aligned(canvas, 125, 62, AlignRight, AlignBottom, "OK >");
     } else {
         char s[24];
-        canvas_set_font(canvas, FontSecondary);
         canvas_draw_str(canvas, 3, 24, app->brute ? "brute" : keys[app->index].name);
         canvas_set_font(canvas, FontPrimary);
         snprintf(
@@ -185,7 +191,7 @@ static void stop_emul(App* app) {
 
 static void start_emul(App* app) {
     app->counter = 0;
-    em4100_build(app);
+    em_build(app);
     app->running = true;
     app->thread = furi_thread_alloc_ex("DomofonRfid", 2048, rfid_thread, app);
     furi_thread_start(app->thread);
@@ -232,7 +238,7 @@ static void input_callback(InputEvent* event, void* ctx) {
                 app->index = (app->index + 1) % KEY_COUNT;
                 memcpy(app->id, keys[app->index].id, 5);
             }
-            em4100_build(app);
+            em_build(app);
         }
     }
 
@@ -249,6 +255,8 @@ int32_t domofon_app(void* p) {
     app->notification = furi_record_open(RECORD_NOTIFICATION);
     app->screen = ScreenMenu;
 
+    furi_hal_rfid_init();
+
     app->view_port = view_port_alloc();
     view_port_draw_callback_set(app->view_port, draw_callback, app);
     view_port_input_callback_set(app->view_port, input_callback, app);
@@ -261,6 +269,7 @@ int32_t domofon_app(void* p) {
     }
 
     stop_emul(app);
+    furi_hal_rfid_pins_reset();
     gui_remove_view_port(app->gui, app->view_port);
     view_port_free(app->view_port);
     furi_record_close(RECORD_GUI);
