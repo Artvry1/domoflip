@@ -9,7 +9,5 @@ App(
     fap_category="Tools",
     fap_author="Venice",
     fap_description="RU intercom master keys and UID brute force",
-    api_version_major=1,
-    api_version_minor=0,
     requires=["gui"],
 )
