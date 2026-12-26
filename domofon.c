@@ -3,8 +3,8 @@
  * EM4100 emulation, waveform layout taken from the stock lfrfid worker:
  * one array entry = one carrier period. duration = period - 1 (ARR),
  * pulse = high time inside the period (CCR), 0 = silence.
- * furi_hal_rfid_init() is not called here: it is not exported to FAPs and
- * already runs at firmware boot.
+ * furi_hal_rfid_init() is not called: not exported to FAPs, runs at boot.
+ * Builds on OFW and on Momentum/Unleashed (same exported symbol set).
  */
 
 #include <furi.h>
