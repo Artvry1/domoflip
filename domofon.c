@@ -1,10 +1,13 @@
 /* Domofon Keys - intercom master keys and automatic UID brute force.
  *
- * RFID: EM4100 emulation, one DMA entry per half carrier period,
- *       duration = 31 ticks (RF/64, 1 tick = 8 us), pulse = 16 for high level.
- * NFC : Mifare UID emulation via ISO14443A listener, ATQA 0x0004, SAK 0x08.
+ * RFID: EM4100 emulation, one DMA entry per half carrier period:
+ *       duration = 31 ticks (1 tick = 8 us), pulse = 16 on high level.
+ *       Full 64-bit frame = 128 entries = 32.8 ms, looped by circular DMA.
+ * NFC : Mifare UID emulation, ATQA 0x0004, SAK 0x08.
  * Auto stepping runs in the worker thread; OK pauses or resumes.
- * If the build complains about NFC, set USE_NFC to 0 and rebuild.
+ *
+ * NFC works with both the old and the new NFC HAL; if no HAL header is
+ * present at all, NFC is disabled automatically and the app still builds.
  */
 
 #include <furi.h>
@@ -19,16 +22,25 @@
 
 #define USE_NFC 1
 
-#if USE_NFC
+#if USE_NFC && __has_include(<furi_hal_nfc.h>)
 #include <furi_hal_nfc.h>
+#define HAVE_NFC 1
+#endif
+
+#if defined(HAVE_NFC) && defined(FURI_HAL_NFC_CARRIER_HZ)
+#define NFC_NEW_HAL 1
+#endif
+
+#if !defined(HAVE_NFC)
+#undef USE_NFC
+#define USE_NFC 0
 #endif
 
 #define KEY_COUNT 40
 #define EM_BITS 64
 #define EM_HALF_TICKS 32
 #define EM_HIGH_TICKS 16
-#define EM_PERIODS_PER_HALF 16
-#define EM_PERIODS (EM_BITS * 2 * EM_PERIODS_PER_HALF)
+#define EM_PERIODS (EM_BITS * 2)
 #define SPEED_COUNT 4
 
 typedef enum {
@@ -116,10 +128,8 @@ typedef struct {
 
 /* ---------- EM4100 frame ---------- */
 
-/* Builds the 64-bit EM4100 frame exactly like the firmware encoder:
- * 9 header bits, 10 nibbles (high first) each followed by an even-parity bit,
- * 4 column parity bits (computed over data + row parity bits), stop bit 0.
- * Parity bit is 1 when the number of ones in the nibble is odd. */
+/* 9 header bits, 10 nibbles (high first) each closed by a parity bit that
+ * makes the number of ones odd, 4 column parity bits, stop bit 0. */
 static uint64_t em_encode(const uint8_t id[5]) {
     uint64_t f = 0;
 
@@ -139,7 +149,6 @@ static uint64_t em_encode(const uint8_t id[5]) {
         }
     }
 
-    /* column parity over the 10 data bits of each column */
     for(uint8_t c = 0; c < 4; c++) {
         uint8_t ones = 0;
         for(uint8_t r = 0; r < 10; r++) {
@@ -162,11 +171,9 @@ static void em_build(App* app) {
         for(uint8_t half = 0; half < 2; half++) {
             bool on = (half == 0) ? level : !level;
 
-            for(uint8_t p = 0; p < EM_PERIODS_PER_HALF; p++) {
-                app->em_dur[n] = EM_HALF_TICKS - 1;
-                app->em_pulse[n] = on ? EM_HIGH_TICKS : 0;
-                n++;
-            }
+            app->em_dur[n] = EM_HALF_TICKS - 1;
+            app->em_pulse[n] = on ? EM_HIGH_TICKS : 0;
+            n++;
         }
     }
 }
@@ -187,23 +194,46 @@ static void rfid_apply(App* app) {
 
 #if USE_NFC
 static void nfc_apply(App* app) {
+#ifdef NFC_NEW_HAL
     static uint8_t atqa[2] = {0x04, 0x00};
 
     furi_hal_nfc_iso14443a_listener_set_col_res_data(app->uid, 4, atqa, 0x08);
     furi_hal_nfc_listener_idle();
     furi_hal_nfc_listener_enable_rx();
+#else
+    FuriHalNfcDevData data;
+
+    memset(&data, 0, sizeof(data));
+    data.uid_len = 4;
+    memcpy(data.uid, app->uid, 4);
+    data.atqa[0] = 0x04;
+    data.atqa[1] = 0x00;
+    data.sak = 0x08;
+
+    furi_hal_nfc_listen_stop();
+    furi_hal_nfc_listen_start(&data);
+#endif
 }
 
 static void nfc_begin(void) {
+#ifdef NFC_NEW_HAL
     furi_hal_nfc_acquire();
     furi_hal_nfc_low_power_mode_stop();
     furi_hal_nfc_set_mode(FuriHalNfcModeListener, FuriHalNfcTechIso14443a);
+#else
+    furi_hal_nfc_init();
+#endif
 }
 
 static void nfc_end(void) {
+#ifdef NFC_NEW_HAL
     furi_hal_nfc_listener_sleep();
     furi_hal_nfc_low_power_mode_start();
     furi_hal_nfc_release();
+#else
+    furi_hal_nfc_listen_stop();
+    furi_hal_nfc_sleep();
+#endif
 }
 #endif
 
@@ -253,6 +283,9 @@ static int32_t emul_thread(void* ctx) {
         nfc_apply(app);
     }
 #endif
+
+    /* let the reader see the very first code before stepping away */
+    furi_delay_ms(150);
 
     while(app->running) {
         uint32_t wait = speed_ms[app->speed];
@@ -335,7 +368,6 @@ static void draw_callback(Canvas* canvas, void* ctx) {
     }
     canvas_draw_str_aligned(canvas, 64, 38, AlignCenter, AlignBottom, s);
 
-    /* progress bar: brute = last byte, keys = list position */
     uint8_t pct = (app->kind == KindBrute) ? (rfid ? app->id[4] : app->uid[3])
                                            : (uint8_t)((app->index * 255) / (KEY_COUNT - 1));
     canvas_draw_frame(canvas, 3, 42, 122, 6);
@@ -421,7 +453,6 @@ static void input_callback(InputEvent* event, void* ctx) {
         if(event->key == InputKeyOk) {
             app->auto_step = !app->auto_step;
             if(!app->auto_step) {
-                /* single manual step on tap */
                 step_once(app);
             }
         } else if(event->key == InputKeyUp) {
@@ -441,7 +472,9 @@ int32_t domofon_app(void* p) {
     UNUSED(p);
 
     App* app = malloc(sizeof(App));
+    if(!app) return -1;
     memset(app, 0, sizeof(App));
+
     app->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
     app->notification = furi_record_open(RECORD_NOTIFICATION);
     app->screen = ScreenMenu;
