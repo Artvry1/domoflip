@@ -1,13 +1,11 @@
 /* Domofon Keys - intercom master keys and automatic UID brute force.
  *
- * RFID: EM4100 emulation, one DMA entry per half carrier period:
- *       duration = 31 ticks (1 tick = 8 us), pulse = 16 on high level.
- *       Full 64-bit frame = 128 entries = 32.8 ms, looped by circular DMA.
+ * RFID: EM4100 emulation, one DMA entry per half carrier period
+ *       (duration 31 ticks, 1 tick = 8 us, pulse 16 on high level).
+ *       Whole 64 bit frame = 128 entries = 32.8 ms, repeated by circular DMA.
  * NFC : Mifare UID emulation, ATQA 0x0004, SAK 0x08.
- * Auto stepping runs in the worker thread; OK pauses or resumes.
  *
- * NFC works with both the old and the new NFC HAL; if no HAL header is
- * present at all, NFC is disabled automatically and the app still builds.
+ * If NFC blocks the build on your SDK, set USE_NFC to 0.
  */
 
 #include <furi.h>
@@ -22,18 +20,11 @@
 
 #define USE_NFC 1
 
-#if USE_NFC && __has_include(<furi_hal_nfc.h>)
+#if USE_NFC
 #include <furi_hal_nfc.h>
-#define HAVE_NFC 1
-#endif
-
-#if defined(HAVE_NFC) && defined(FURI_HAL_NFC_CARRIER_HZ)
+#ifdef FURI_HAL_NFC_CARRIER_HZ
 #define NFC_NEW_HAL 1
 #endif
-
-#if !defined(HAVE_NFC)
-#undef USE_NFC
-#define USE_NFC 0
 #endif
 
 #define KEY_COUNT 40
@@ -128,19 +119,27 @@ typedef struct {
 
 /* ---------- EM4100 frame ---------- */
 
-/* 9 header bits, 10 nibbles (high first) each closed by a parity bit that
- * makes the number of ones odd, 4 column parity bits, stop bit 0. */
+/* 9 header bits, then 10 nibbles (high nibble first) each closed by a parity
+ * bit that makes the number of ones odd, then 4 column parity bits, then a
+ * zero stop bit. Same layout the firmware encoder produces. */
 static uint64_t em_encode(const uint8_t id[5]) {
     uint64_t f = 0;
+    uint8_t b;
+    uint8_t half;
+    uint8_t k;
+    uint8_t c;
+    uint8_t r;
 
-    for(uint8_t i = 0; i < 9; i++) f = (f << 1) | 1;
+    for(b = 0; b < 9; b++) {
+        f = (f << 1) | 1;
+    }
 
-    for(uint8_t b = 0; b < 5; b++) {
-        for(uint8_t half = 0; half < 2; half++) {
+    for(b = 0; b < 5; b++) {
+        for(half = 0; half < 2; half++) {
             uint8_t nib = half ? (uint8_t)(id[b] & 0x0F) : (uint8_t)(id[b] >> 4);
             uint8_t ones = 0;
 
-            for(uint8_t k = 0; k < 4; k++) {
+            for(k = 0; k < 4; k++) {
                 uint8_t bit = (nib >> (3 - k)) & 1;
                 ones += bit;
                 f = (f << 1) | bit;
@@ -149,9 +148,9 @@ static uint64_t em_encode(const uint8_t id[5]) {
         }
     }
 
-    for(uint8_t c = 0; c < 4; c++) {
+    for(c = 0; c < 4; c++) {
         uint8_t ones = 0;
-        for(uint8_t r = 0; r < 10; r++) {
+        for(r = 0; r < 10; r++) {
             ones += (f >> (58 - r * 5 - c)) & 1;
         }
         f = (f << 1) | (ones & 1);
@@ -164,11 +163,13 @@ static uint64_t em_encode(const uint8_t id[5]) {
 static void em_build(App* app) {
     uint64_t frame = em_encode(app->id);
     uint32_t n = 0;
+    uint8_t bit;
+    uint8_t half;
 
-    for(uint8_t bit = 0; bit < EM_BITS; bit++) {
+    for(bit = 0; bit < EM_BITS; bit++) {
         bool level = (frame >> (EM_BITS - 1 - bit)) & 1;
 
-        for(uint8_t half = 0; half < 2; half++) {
+        for(half = 0; half < 2; half++) {
             bool on = (half == 0) ? level : !level;
 
             app->em_dur[n] = EM_HALF_TICKS - 1;
@@ -218,7 +219,6 @@ static void nfc_apply(App* app) {
 static void nfc_begin(void) {
 #ifdef NFC_NEW_HAL
     furi_hal_nfc_acquire();
-    furi_hal_nfc_low_power_mode_stop();
     furi_hal_nfc_set_mode(FuriHalNfcModeListener, FuriHalNfcTechIso14443a);
 #else
     furi_hal_nfc_init();
@@ -228,7 +228,6 @@ static void nfc_begin(void) {
 static void nfc_end(void) {
 #ifdef NFC_NEW_HAL
     furi_hal_nfc_listener_sleep();
-    furi_hal_nfc_low_power_mode_start();
     furi_hal_nfc_release();
 #else
     furi_hal_nfc_listen_stop();
@@ -284,13 +283,14 @@ static int32_t emul_thread(void* ctx) {
     }
 #endif
 
-    /* let the reader see the very first code before stepping away */
-    furi_delay_ms(150);
+    /* give the reader time to see the first code */
+    furi_delay_ms(300);
 
     while(app->running) {
         uint32_t wait = speed_ms[app->speed];
 
         if(app->auto_step) {
+            if(app->screen != ScreenRfid) wait += 250;
             step_once(app);
             view_port_update(app->view_port);
         } else {
@@ -315,6 +315,10 @@ static int32_t emul_thread(void* ctx) {
 
 static void draw_callback(Canvas* canvas, void* ctx) {
     App* app = ctx;
+    char s[24];
+    bool rfid;
+    uint8_t pct;
+
     furi_mutex_acquire(app->mutex, FuriWaitForever);
 
     canvas_set_color(canvas, ColorWhite);
@@ -329,7 +333,8 @@ static void draw_callback(Canvas* canvas, void* ctx) {
 
     if(app->screen == ScreenMenu) {
         const char* items[4] = {"RFID keys", "RFID brute", "NFC keys", "NFC brute"};
-        for(uint8_t i = 0; i < 4; i++) {
+        uint8_t i;
+        for(i = 0; i < 4; i++) {
             uint8_t y = 24 + i * 10;
             if(i == app->cursor) {
                 canvas_draw_box(canvas, 2, y - 8, 124, 10);
@@ -345,10 +350,9 @@ static void draw_callback(Canvas* canvas, void* ctx) {
         return;
     }
 
-    char s[24];
-    bool rfid = app->screen == ScreenRfid;
+    rfid = (app->screen == ScreenRfid);
 
-    canvas_draw_str(canvas, 3, 23, app->kind == KindKeys ? keys[app->index].name : "brute");
+    canvas_draw_str(canvas, 3, 23, (app->kind == KindKeys) ? keys[app->index].name : "brute");
     canvas_draw_str_aligned(canvas, 125, 23, AlignRight, AlignBottom, speed_labels[app->speed]);
 
     canvas_set_font(canvas, FontPrimary);
@@ -368,8 +372,12 @@ static void draw_callback(Canvas* canvas, void* ctx) {
     }
     canvas_draw_str_aligned(canvas, 64, 38, AlignCenter, AlignBottom, s);
 
-    uint8_t pct = (app->kind == KindBrute) ? (rfid ? app->id[4] : app->uid[3])
-                                           : (uint8_t)((app->index * 255) / (KEY_COUNT - 1));
+    if(app->kind == KindBrute) {
+        pct = rfid ? app->id[4] : app->uid[3];
+    } else {
+        pct = (uint8_t)((app->index * 255) / (KEY_COUNT - 1));
+    }
+
     canvas_draw_frame(canvas, 3, 42, 122, 6);
     if(pct) canvas_draw_box(canvas, 4, 43, (uint8_t)((120 * pct) / 255), 4);
 
@@ -469,10 +477,11 @@ static void input_callback(InputEvent* event, void* ctx) {
 /* ---------- entry ---------- */
 
 int32_t domofon_app(void* p) {
+    App* app;
     UNUSED(p);
 
-    App* app = malloc(sizeof(App));
-    if(!app) return -1;
+    app = malloc(sizeof(App));
+    if(app == NULL) return -1;
     memset(app, 0, sizeof(App));
 
     app->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
