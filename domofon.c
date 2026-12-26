@@ -1,7 +1,16 @@
 /* Domofon - intercom master keys and automatic UID brute force.
  * RFID: EM4100, one DMA entry per half period (31 ticks, pulse 16 on high).
  * NFC : Mifare UID, ATQA 0x0004, SAK 0x08 - disabled by default.
- * After a successful build set USE_NFC to 1 to enable NFC. */
+ * After a successful build set USE_NFC to 1 to enable NFC.
+ *
+ * NOTE: furi_hal_rfid_init() is intentionally NOT called here.
+ * In official firmware this symbol is disabled for external apps
+ * (see targets/f7/api_symbols.csv: "Function,-,furi_hal_rfid_init").
+ * The RFID HAL is already initialized by the firmware itself at boot
+ * (targets/f7/src/main.c -> furi_hal_init -> furi_hal_rfid_init),
+ * and calling init a second time would hit
+ * furi_check(furi_hal_rfid == NULL) and crash the device.
+ */
 
 #include <furi.h>
 #include <furi_hal.h>
@@ -207,8 +216,10 @@ static void step(App* a) {
 static int32_t worker(void* ctx) {
     App* a = ctx;
 
+    /* No furi_hal_rfid_init() here: the firmware already initialized
+     * the RFID HAL at boot, and the symbol is disabled for external apps. */
+
     if(a->sc == ScRfid) {
-        furi_hal_rfid_init();
         rfid_apply(a);
     }
 #if USE_NFC
