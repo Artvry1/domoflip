@@ -273,7 +273,6 @@ static int32_t emul_thread(void* ctx) {
     App* app = ctx;
 
     if(app->screen == ScreenRfid) {
-        furi_hal_rfid_init();
         rfid_apply(app);
     }
 #if USE_NFC
