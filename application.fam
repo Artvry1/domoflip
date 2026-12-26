@@ -1,13 +1,12 @@
 App(
     appid="domofon",
-    name="Domofon Keys",
+    name="Domofon",
     apptype=FlipperAppType.EXTERNAL,
     entry_point="domofon_app",
     sources=["domofon.c"],
-    stack_size=3 * 1024,
+    stack_size=2048,
     fap_version="1.0",
     fap_category="Tools",
     fap_author="Venice",
-    fap_description="Intercom master keys and auto UID brute",
-    requires=["gui", "notification"],
+    fap_description="Intercom keys and UID brute",
 )
