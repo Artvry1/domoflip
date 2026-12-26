@@ -5,9 +5,9 @@ App(
     entry_point="domofon_app",
     sources=["domofon.c"],
     stack_size=4 * 1024,
-    fap_version="1.0",
+    fap_version="2.0",
     fap_category="Tools",
     fap_author="Venice",
-    fap_description="RU intercom master keys and UID brute force",
+    fap_description="Intercom master keys, auto brute, RFID and NFC",
     requires=["gui"],
 )
