@@ -76,10 +76,8 @@ typedef struct {
 static void em_build(App* app) {
     uint64_t frame = 0;
 
-    /* 9 header ones */
     for(uint8_t i = 0; i < 9; i++) frame = (frame << 1) | 1;
 
-    /* 10 nibbles, each preceded by an even row parity bit */
     for(uint8_t nib = 0; nib < 10; nib++) {
         uint8_t src = app->id[nib / 2];
         uint8_t val = (nib % 2) ? (src & 0x0F) : (src >> 4);
@@ -94,7 +92,6 @@ static void em_build(App* app) {
         }
     }
 
-    /* 4 column parity bits */
     for(uint8_t c = 0; c < 4; c++) {
         uint8_t sum = 0;
         for(uint8_t r = 0; r < 10; r++) {
@@ -105,7 +102,6 @@ static void em_build(App* app) {
         frame = (frame << 1) | (sum & 1);
     }
 
-    /* stop bit */
     frame = (frame << 1) | 0;
 
     uint32_t n = 0;
