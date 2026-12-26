@@ -1,8 +1,8 @@
 /* Domofon Keys - intercom master keys and automatic UID brute force.
  *
- * RFID: EM4100 emulation, one DMA entry per carrier period,
- *       duration = period - 1, pulse = high time (0 = silence).
- * NFC : Mifare UID emulation, ATQA 0x0004, SAK 0x08.
+ * RFID: EM4100 emulation, one DMA entry per half carrier period,
+ *       duration = 31 ticks (RF/64, 1 tick = 8 us), pulse = 16 for high level.
+ * NFC : Mifare UID emulation via ISO14443A listener, ATQA 0x0004, SAK 0x08.
  * Auto stepping runs in the worker thread; OK pauses or resumes.
  * If the build complains about NFC, set USE_NFC to 0 and rebuild.
  */
@@ -14,6 +14,7 @@
 #include <notification/notification.h>
 #include <notification/notification_messages.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define USE_NFC 1
@@ -24,9 +25,9 @@
 
 #define KEY_COUNT 40
 #define EM_BITS 64
-#define EM_PERIOD_TICKS 64
-#define EM_HIGH_TICKS 32
-#define EM_PERIODS_PER_HALF 32
+#define EM_HALF_TICKS 32
+#define EM_HIGH_TICKS 16
+#define EM_PERIODS_PER_HALF 16
 #define EM_PERIODS (EM_BITS * 2 * EM_PERIODS_PER_HALF)
 #define SPEED_COUNT 4
 
@@ -113,45 +114,56 @@ typedef struct {
     uint32_t em_pulse[EM_PERIODS];
 } App;
 
-/* ---------- frame ---------- */
+/* ---------- EM4100 frame ---------- */
+
+/* Builds the 64-bit EM4100 frame exactly like the firmware encoder:
+ * 9 header bits, 10 nibbles (high first) each followed by an even-parity bit,
+ * 4 column parity bits (computed over data + row parity bits), stop bit 0.
+ * Parity bit is 1 when the number of ones in the nibble is odd. */
+static uint64_t em_encode(const uint8_t id[5]) {
+    uint64_t f = 0;
+
+    for(uint8_t i = 0; i < 9; i++) f = (f << 1) | 1;
+
+    for(uint8_t b = 0; b < 5; b++) {
+        for(uint8_t half = 0; half < 2; half++) {
+            uint8_t nib = half ? (uint8_t)(id[b] & 0x0F) : (uint8_t)(id[b] >> 4);
+            uint8_t ones = 0;
+
+            for(uint8_t k = 0; k < 4; k++) {
+                uint8_t bit = (nib >> (3 - k)) & 1;
+                ones += bit;
+                f = (f << 1) | bit;
+            }
+            f = (f << 1) | (ones & 1);
+        }
+    }
+
+    /* column parity over the 10 data bits of each column */
+    for(uint8_t c = 0; c < 4; c++) {
+        uint8_t ones = 0;
+        for(uint8_t r = 0; r < 10; r++) {
+            ones += (f >> (58 - r * 5 - c)) & 1;
+        }
+        f = (f << 1) | (ones & 1);
+    }
+
+    f = (f << 1) | 0;
+    return f;
+}
 
 static void em_build(App* app) {
-    uint64_t frame = 0;
-
-    for(uint8_t i = 0; i < 9; i++) frame = (frame << 1) | 1;
-
-    for(uint8_t nib = 0; nib < 10; nib++) {
-        uint8_t src = app->id[nib / 2];
-        uint8_t val = (nib % 2) ? (src & 0x0F) : (src >> 4);
-        uint8_t ones = 0;
-
-        for(uint8_t k = 0; k < 4; k++) {
-            if(val & (8 >> k)) ones++;
-        }
-        frame = (frame << 1) | ((ones & 1) == 0);
-        for(uint8_t k = 0; k < 4; k++) {
-            frame = (frame << 1) | ((val & (8 >> k)) != 0);
-        }
-    }
-
-    for(uint8_t c = 0; c < 4; c++) {
-        uint8_t sum = 0;
-        for(uint8_t r = 0; r < 10; r++) {
-            uint8_t src = app->id[r / 2];
-            uint8_t val = (r % 2) ? (src & 0x0F) : (src >> 4);
-            sum += (val & (8 >> c)) != 0;
-        }
-        frame = (frame << 1) | (sum & 1);
-    }
-    frame = (frame << 1) | 0;
-
+    uint64_t frame = em_encode(app->id);
     uint32_t n = 0;
+
     for(uint8_t bit = 0; bit < EM_BITS; bit++) {
         bool level = (frame >> (EM_BITS - 1 - bit)) & 1;
+
         for(uint8_t half = 0; half < 2; half++) {
             bool on = (half == 0) ? level : !level;
+
             for(uint8_t p = 0; p < EM_PERIODS_PER_HALF; p++) {
-                app->em_dur[n] = EM_PERIOD_TICKS - 1;
+                app->em_dur[n] = EM_HALF_TICKS - 1;
                 app->em_pulse[n] = on ? EM_HIGH_TICKS : 0;
                 n++;
             }
@@ -171,18 +183,27 @@ static void rfid_apply(App* app) {
         app->em_dur, app->em_pulse, EM_PERIODS, rfid_dma_callback, app);
 }
 
+/* ---------- NFC ---------- */
+
 #if USE_NFC
 static void nfc_apply(App* app) {
-    FuriHalNfcDevData data;
-    memset(&data, 0, sizeof(data));
-    data.uid_len = 4;
-    memcpy(data.uid, app->uid, 4);
-    data.atqa[0] = 0x04;
-    data.atqa[1] = 0x00;
-    data.sak = 0x08;
+    static uint8_t atqa[2] = {0x04, 0x00};
 
-    furi_hal_nfc_listen_stop();
-    furi_hal_nfc_listen_start(&data);
+    furi_hal_nfc_iso14443a_listener_set_col_res_data(app->uid, 4, atqa, 0x08);
+    furi_hal_nfc_listener_idle();
+    furi_hal_nfc_listener_enable_rx();
+}
+
+static void nfc_begin(void) {
+    furi_hal_nfc_acquire();
+    furi_hal_nfc_low_power_mode_stop();
+    furi_hal_nfc_set_mode(FuriHalNfcModeListener, FuriHalNfcTechIso14443a);
+}
+
+static void nfc_end(void) {
+    furi_hal_nfc_listener_sleep();
+    furi_hal_nfc_low_power_mode_start();
+    furi_hal_nfc_release();
 }
 #endif
 
@@ -223,11 +244,12 @@ static int32_t emul_thread(void* ctx) {
     App* app = ctx;
 
     if(app->screen == ScreenRfid) {
+        furi_hal_rfid_init();
         rfid_apply(app);
     }
 #if USE_NFC
     else {
-        furi_hal_nfc_init();
+        nfc_begin();
         nfc_apply(app);
     }
 #endif
@@ -250,8 +272,7 @@ static int32_t emul_thread(void* ctx) {
     }
 #if USE_NFC
     else {
-        furi_hal_nfc_listen_stop();
-        furi_hal_nfc_sleep();
+        nfc_end();
     }
 #endif
     return 0;
@@ -286,7 +307,6 @@ static void draw_callback(Canvas* canvas, void* ctx) {
                 canvas_draw_str(canvas, 6, y, items[i]);
             }
         }
-        canvas_set_font(canvas, FontSecondary);
         canvas_draw_str_aligned(canvas, 125, 62, AlignRight, AlignBottom, "OK >");
         furi_mutex_release(app->mutex);
         return;
@@ -295,7 +315,6 @@ static void draw_callback(Canvas* canvas, void* ctx) {
     char s[24];
     bool rfid = app->screen == ScreenRfid;
 
-    canvas_set_font(canvas, FontSecondary);
     canvas_draw_str(canvas, 3, 23, app->kind == KindKeys ? keys[app->index].name : "brute");
     canvas_draw_str_aligned(canvas, 125, 23, AlignRight, AlignBottom, speed_labels[app->speed]);
 
@@ -311,13 +330,14 @@ static void draw_callback(Canvas* canvas, void* ctx) {
             app->id[3],
             app->id[4]);
     } else {
-        snprintf(s, sizeof(s), "%02X%02X%02X%02X", app->uid[0], app->uid[1], app->uid[2], app->uid[3]);
+        snprintf(
+            s, sizeof(s), "%02X%02X%02X%02X", app->uid[0], app->uid[1], app->uid[2], app->uid[3]);
     }
     canvas_draw_str_aligned(canvas, 64, 38, AlignCenter, AlignBottom, s);
 
     /* progress bar: brute = last byte, keys = list position */
     uint8_t pct = (app->kind == KindBrute) ? (rfid ? app->id[4] : app->uid[3])
-                                          : (uint8_t)((app->index * 255) / (KEY_COUNT - 1));
+                                           : (uint8_t)((app->index * 255) / (KEY_COUNT - 1));
     canvas_draw_frame(canvas, 3, 42, 122, 6);
     if(pct) canvas_draw_box(canvas, 4, 43, (uint8_t)((120 * pct) / 255), 4);
 
@@ -358,10 +378,7 @@ static void start_emul(App* app) {
     app->auto_step = true;
     if(app->kind == KindKeys) {
         memcpy(app->id, keys[0].id, 5);
-        app->uid[0] = keys[0].id[0];
-        app->uid[1] = keys[0].id[1];
-        app->uid[2] = keys[0].id[2];
-        app->uid[3] = keys[0].id[3];
+        memcpy(app->uid, keys[0].id, 4);
     } else {
         memset(app->id, 0, 5);
         memset(app->uid, 0, 4);
