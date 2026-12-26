@@ -376,7 +376,7 @@ static void session_begin(App* a, Mode mode, Kind kind) {
     }
 
     a->run = true;
-    a->th = furi_thread_alloc_ex("DomofonEmul", 2048, worker, a);
+    a->th = furi_thread_alloc_ex("DomofonEmul", 4096, worker, a);
     furi_thread_start(a->th);
     notification_message(a->nt, &sequence_blink_start_blue);
 }
