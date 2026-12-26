@@ -1,8 +1,9 @@
 /* Domofon Keys - 125 kHz intercom master keys and UID brute force.
  *
- * EM4100 emulation: the DMA plays two arrays, one entry per carrier period.
- * duration -> TIM ARR (period), pulse -> CCR3 (pulse width, 0 = silence).
- * A frame is 64 bits, each bit 64 carrier periods, Manchester encoded.
+ * EM4100 emulation, waveform layout taken from the stock lfrfid worker:
+ * one array entry = one carrier period. duration = period - 1 (ARR),
+ * pulse = high time inside the period (CCR), 0 = silence.
+ * Carrier period is 64 timer ticks, half-bit is 32 periods.
  */
 
 #include <furi.h>
@@ -16,8 +17,10 @@
 
 #define KEY_COUNT 20
 #define EM_BITS 64
+#define EM_PERIOD_TICKS 64
+#define EM_HIGH_TICKS 32
 #define EM_PERIODS_PER_HALF 32
-#define EM_PERIODS (EM_BITS * EM_PERIODS_PER_HALF * 2)
+#define EM_PERIODS (EM_BITS * 2 * EM_PERIODS_PER_HALF)
 
 typedef enum {
     ScreenMenu,
@@ -68,14 +71,15 @@ typedef struct {
     uint8_t id[5];
     uint32_t em_dur[EM_PERIODS];
     uint32_t em_pulse[EM_PERIODS];
-    uint32_t em_len;
 } App;
 
 static void em_build(App* app) {
     uint64_t frame = 0;
 
+    /* 9 header ones */
     for(uint8_t i = 0; i < 9; i++) frame = (frame << 1) | 1;
 
+    /* 10 nibbles, each preceded by an even row parity bit */
     for(uint8_t nib = 0; nib < 10; nib++) {
         uint8_t src = app->id[nib / 2];
         uint8_t val = (nib % 2) ? (src & 0x0F) : (src >> 4);
@@ -90,6 +94,7 @@ static void em_build(App* app) {
         }
     }
 
+    /* 4 column parity bits */
     for(uint8_t c = 0; c < 4; c++) {
         uint8_t sum = 0;
         for(uint8_t r = 0; r < 10; r++) {
@@ -99,7 +104,9 @@ static void em_build(App* app) {
         }
         frame = (frame << 1) | (sum & 1);
     }
-    frame = (frame << 1) | 0; /* stop bit */
+
+    /* stop bit */
+    frame = (frame << 1) | 0;
 
     uint32_t n = 0;
     for(uint8_t bit = 0; bit < EM_BITS; bit++) {
@@ -107,13 +114,12 @@ static void em_build(App* app) {
         for(uint8_t half = 0; half < 2; half++) {
             bool on = (half == 0) ? level : !level;
             for(uint8_t p = 0; p < EM_PERIODS_PER_HALF; p++) {
-                app->em_dur[n] = 1;
-                app->em_pulse[n] = on ? 1 : 0;
+                app->em_dur[n] = EM_PERIOD_TICKS - 1;
+                app->em_pulse[n] = on ? EM_HIGH_TICKS : 0;
                 n++;
             }
         }
     }
-    app->em_len = n;
 }
 
 static void rfid_dma_callback(bool half, void* context) {
@@ -124,7 +130,7 @@ static void rfid_dma_callback(bool half, void* context) {
 static int32_t rfid_thread(void* ctx) {
     App* app = ctx;
     furi_hal_rfid_tim_emulate_dma_start(
-        app->em_dur, app->em_pulse, app->em_len, rfid_dma_callback, app);
+        app->em_dur, app->em_pulse, EM_PERIODS, rfid_dma_callback, app);
     while(app->running) {
         furi_delay_ms(50);
     }
