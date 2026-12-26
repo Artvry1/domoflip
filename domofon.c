@@ -3,7 +3,8 @@
  * EM4100 emulation, waveform layout taken from the stock lfrfid worker:
  * one array entry = one carrier period. duration = period - 1 (ARR),
  * pulse = high time inside the period (CCR), 0 = silence.
- * Carrier period is 64 timer ticks, half-bit is 32 periods.
+ * furi_hal_rfid_init() is not called here: it is not exported to FAPs and
+ * already runs at firmware boot.
  */
 
 #include <furi.h>
@@ -256,8 +257,6 @@ int32_t domofon_app(void* p) {
     app->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
     app->notification = furi_record_open(RECORD_NOTIFICATION);
     app->screen = ScreenMenu;
-
-    furi_hal_rfid_init();
 
     app->view_port = view_port_alloc();
     view_port_draw_callback_set(app->view_port, draw_callback, app);
